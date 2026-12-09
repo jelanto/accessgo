@@ -6,7 +6,7 @@ import type { RouteGroup } from '../lib/routeGroups';
 import {
   cancelSpeech, earcon, listen, recognitionSupported, requestMicrophone, speakText, spell, unlockAudio, VoiceError, type ListenState,
 } from '../lib/voice';
-import { matchPlaces, parseGlobal, parseKeyword, parseNumber, parseSettings, parseTransportMode, parseYesNo, placeKind, prepareIndex } from '../lib/voiceMatch';
+import { matchPlaces, parseGlobal, parseKeyword, parseNumber, parseSettings, parseTimeChoice, parseTransportMode, parseYesNo, placeKind, prepareIndex } from '../lib/voiceMatch';
 import {
   addDays, autoPickSeats, describeSeat, isBookable, layoutFor, slotChoices, timetableChoices, todayIst,
   type Booking, type DepartureChoice,
@@ -62,6 +62,9 @@ export default function VoiceJourney({ preferences, onSearch, onBook, routeDetai
   const active = useRef(false);
   const abort = useRef<AbortController | null>(null);
   const note = useRef(''); // short confirmation spoken together with the next question
+  // Keyboard fallback: number keys (and Y / N) answer the current question instantly.
+  const typed = useRef<((alts: string[]) => void) | null>(null);
+  const pendingKey = useRef<string[] | null>(null);
   const signedInRef = useRef(signedIn); signedInRef.current = signedIn;
   const prefsRef = useRef(preferences); prefsRef.current = preferences;
 
@@ -83,23 +86,49 @@ export default function VoiceJourney({ preferences, onSearch, onBook, routeDetai
     return () => document.removeEventListener('keydown', onKey);
   }, [hotkey]);
 
+  useEffect(() => {
+    if (!running) return;
+    const onKey = (e: KeyboardEvent) => {
+      const el = e.target as HTMLElement | null;
+      if (e.altKey || e.ctrlKey || e.metaKey || el?.closest('input,textarea,select,[contenteditable="true"]')) return;
+      const answer = /^[1-9]$/.test(e.key) ? e.key : e.key.toLowerCase() === 'y' ? 'yes' : e.key.toLowerCase() === 'n' ? 'no' : null;
+      if (!answer) return;
+      e.preventDefault();
+      if (typed.current) typed.current([answer]);
+      else { pendingKey.current = [answer]; cancelSpeech(); } // answered while the question was still being read
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [running]);
+
   const check = () => { if (!active.current) throw new Stopped(); };
   const say = async (text: string) => { check(); const full = note.current ? `${note.current} ${text}` : text; note.current = ''; setStatus(full); await speakText(full); check(); };
 
   /** Ask a question and keep asking (briefly) until the answer parses. */
   async function ask<T>(prompt: string, parse: (alts: string[]) => T | undefined, o: { reprompt?: string; quick?: boolean; tries?: number; maxMs?: number; miss?: (heard: string) => string; ready?: (alts: string[]) => boolean } = {}): Promise<T> {
     let text = prompt, misses = 0;
-    const tries = o.tries ?? 3;
+    const tries = o.tries ?? (o.quick ? 4 : 3);
     for (;;) {
+      pendingKey.current = null;
       await say(text);
       setHeard('');
       let alts: string[];
+      const turn = new AbortController();
+      const stopTurn = () => turn.abort();
+      abort.current?.signal.addEventListener('abort', stopTurn);
       try {
-        alts = await listen({
+        if (pendingKey.current) { alts = pendingKey.current; pendingKey.current = null; }
+        else {
+        const byKey = new Promise<string[]>(resolve => { typed.current = resolve; });
+        const byVoice = listen({
           accept: o.quick ? a => parse(a) !== undefined || parseGlobal(a) !== undefined : undefined,
-          ready: o.ready, signal: abort.current?.signal, onState: setMicState, onInterim: setHeard, maxMs: o.maxMs,
+          ready: o.ready, signal: turn.signal, onState: setMicState, onInterim: setHeard, maxMs: o.maxMs,
           onTiming: t => setTiming(t.micReadyMs < 0 ? '' : `Microphone ready ${(t.micReadyMs / 1000).toFixed(1)} s after the question${t.afterSpeechMs != null ? ` · answer taken ${(t.afterSpeechMs / 1000).toFixed(1)} s after you stopped` : ''}`),
         });
+        byVoice.catch(() => {}); // ignored if a key press wins the race
+        alts = await Promise.race([byVoice, byKey]);
+        turn.abort(); // a key press won: stop listening (harmless if the voice answer came first)
+        }
       } catch (e) {
         if (!(e instanceof VoiceError)) throw e;
         if (e.code === 'aborted') throw new Stopped();
@@ -109,6 +138,9 @@ export default function VoiceJourney({ preferences, onSearch, onBook, routeDetai
         const why = e.code === 'network' ? 'Connection problem. ' : misses === 1 ? 'Sorry, I did not catch that. ' : 'I still cannot hear you. Speak a little louder or move closer to the microphone. ';
         text = why + (o.reprompt ?? prompt);
         continue;
+      } finally {
+        typed.current = null;
+        abort.current?.signal.removeEventListener('abort', stopTurn);
       }
       setHeard(alts[0]);
       const command = parseGlobal(alts);
@@ -140,15 +172,15 @@ export default function VoiceJourney({ preferences, onSearch, onBook, routeDetai
         continue;
       }
       const pick = await ask(
-        `I found ${matches.length} matches. ${matches.map((m, i) => `${i + 1}: ${spokenPlace(m.option)}.`).join(' ')} Say the number, or say none.`,
+        `I found ${matches.length} matches. ${matches.map((m, i) => `Option ${i + 1}: ${spokenPlace(m.option)}.`).join(' ')} Say option and the number, like option one. Or say none of these.`,
         alts => {
-          if (/\b(none|neither|nothing|other|different|wrong)\b/i.test(alts[0] ?? '')) return 0;
           const n = parseNumber(alts, matches.length);
           if (n) return n;
+          if (/\b(none of (these|them|those)|neither|nothing|different|wrong|not these)\b/i.test(alts[0] ?? '') || /^\s*none\s*$/i.test(alts[0] ?? '')) return 0;
           const byName = matchPlaces(alts, matches.map(m => m.option), 1)[0];
           return byName ? matches.findIndex(m => m.option === byName.option) + 1 : undefined;
         },
-        { quick: true, reprompt: `Say a number from 1 to ${matches.length}, or say none.` });
+        { quick: true, reprompt: `Say option one${matches.length > 1 ? `, option two` : ''}${matches.length > 2 ? ', or option three' : ''}. You can also press the number key. Or say none of these.` });
       if (pick > 0) return matches[pick - 1].option.label;
     }
     throw new Error('I could not confirm the place. Please try again, or choose it from the list.');
@@ -187,15 +219,15 @@ export default function VoiceJourney({ preferences, onSearch, onBook, routeDetai
       onRequireSignIn?.(route, from, to);
       return;
     }
-    const passengers = await ask('How many passengers? Say a number from 1 to 6.', a => parseNumber(a, 6), { quick: true, reprompt: 'Say a number from 1 to 6.' });
+    const passengers = await ask('How many passengers? For example, say two passengers.', a => parseNumber(a, 6), { quick: true, reprompt: 'Say the number of passengers, from one to six, like two passengers. You can also press the number key.' });
     let choices = route.legs?.length ? timetableChoices(route) : slotChoices(route, from, to, todayIst());
     if (!choices.length && !route.legs?.length) choices = slotChoices(route, from, to, addDays(todayIst(), 1));
     if (!choices.length) { await say('All listed departures for this service have already left. Please search again for later departures.'); return; }
     const list = choices.slice(0, 3);
     let choice = list[0];
     if (list.length > 1) {
-      const n = await ask(`Which departure? ${list.map((c, i) => `${i + 1}: ${spokenWhen(c.departureAt)}`).join('. ')}. Say the number.`,
-        a => parseNumber(a, list.length), { quick: true, reprompt: `Say a number from 1 to ${list.length}.` });
+      const n = await ask(`Which departure? ${list.map((c, i) => `Option ${i + 1}: ${spokenWhen(c.departureAt)}`).join('. ')}. Say the option number or the time.`,
+        a => parseNumber(a, list.length) ?? parseTimeChoice(a, list.map(c => c.departureAt)), { quick: true, reprompt: `Say option one${list.length > 2 ? ', option two, or option three' : ', or option two'}, or say the time. You can also press the number key.` });
       choice = list[n - 1];
     }
     const help = await askYesNo('Do you need staff assistance when boarding? Say yes or no.');
@@ -238,9 +270,9 @@ export default function VoiceJourney({ preferences, onSearch, onBook, routeDetai
     const top = results.slice(0, 3);
     let intro = `I found ${results.length} route option${results.length > 1 ? 's' : ''}. ${top.map((r, i) => `Option ${i + 1}: ${shortRoute(r)}.`).join(' ')}`;
     for (;;) {
-      const pick = await ask(`${intro} Say an option number, or say done.`,
-        alts => (parseKeyword(alts, { done: /\b(done|finish|finished|exit|nothing|no thanks)\b/ }) ? 0 : parseNumber(alts, top.length)),
-        { quick: true, reprompt: `Say a number from 1 to ${top.length}, or say done.` });
+      const pick = await ask(`${intro} Say option and the number, like option one. Or say done.`,
+        alts => parseNumber(alts, top.length) ?? (parseKeyword(alts, { done: /\b(done|finish|finished|exit|nothing|no thanks)\b/ }) ? 0 : undefined),
+        { quick: true, reprompt: `Say option one${top.length > 1 ? ' or option two' : ''}${top.length > 2 ? ' or option three' : ''}, or press the number key. Or say done.` });
       if (pick === 0) { await say('Okay. The routes are on screen.'); return; }
       const route = top[pick - 1];
       let prompt = `Option ${pick}. ${onBook && isBookable(route) ? 'Say book to reserve seats, ' : 'Say '}details to hear more, or back for other options.`;
@@ -325,6 +357,7 @@ export default function VoiceJourney({ preferences, onSearch, onBook, routeDetai
       <p role="status" aria-live="polite" className="voice-status">
         {status || (preferencesOnly ? 'Say all the settings you want on in one sentence, for example "wheelchair and voice guidance". Microphone permission is required.' : 'Say where you are starting, where you are going, how you want to travel and any travel needs. Then book seats by voice. Microphone permission is required.')}
       </p>
+      {running && <p className="voice-heard">Tip: you can also press a number key, or Y for yes and N for no.</p>}
       {running && heard && <p className="voice-heard" aria-hidden="true">Heard: “{heard}”</p>}
       {timing && <p className="voice-timing" aria-hidden="true">{timing}</p>}
     </div>

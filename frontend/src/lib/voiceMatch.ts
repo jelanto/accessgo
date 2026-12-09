@@ -140,24 +140,62 @@ const NUMBER_WORDS: Record<string, number> = {
   one: 1, first: 1, '1st': 1, two: 2, second: 2, '2nd': 2, three: 3, third: 3, '3rd': 3,
   four: 4, fourth: 4, '4th': 4, five: 5, fifth: 5, '5th': 5, six: 6, sixth: 6, '6th': 6,
   seven: 7, eight: 8, nine: 9, ten: 10, single: 1, double: 2, couple: 2,
-  onnu: 1, rendu: 2, moonu: 3, naalu: 4, anju: 5, aaru: 6, // Tamil
+  onnu: 1, ondru: 1, rendu: 2, irandu: 2, moonu: 3, moondru: 3, naalu: 4, naangu: 4, anju: 5, aindhu: 5, aaru: 6, // Tamil
+  ek: 1, teen: 3, chaar: 4, char: 4, paanch: 5, panch: 5, chhe: 6, chhah: 6, // Hindi
 };
-// Mishearings that only count when the answer is short (so "I want to go" is not "2").
-const HOMOPHONES: Record<string, number> = { won: 1, van: 1, wan: 1, to: 2, too: 2, tu: 2, tree: 3, free: 3, tri: 3, for: 4, fore: 4, fiv: 5, sicks: 6, sex: 6 };
-/** A number between 1 and max from any alternative ("option two", "2", "second", "to"). */
+// How short answers are often mis-heard (Indian English especially). Counted only when the
+// answer is short or follows a cue word, so "I want to go" is not read as 2.
+const HOMOPHONES: Record<string, number> = {
+  won: 1, van: 1, wan: 1, when: 1, von: 1, juan: 1, on: 1,
+  to: 2, too: 2, tu: 2, do: 2, tow: 2, toh: 2, tue: 2,
+  tree: 3, free: 3, tri: 3, sri: 3, shree: 3, thri: 3, dree: 3, street: 3, trees: 3,
+  for: 4, fore: 4, far: 4, foe: 4, fourr: 4, phor: 4,
+  fiv: 5, fife: 5, fight: 5, hive: 5, wife: 5,
+  sicks: 6, sex: 6, sick: 6, sikh: 6, seeks: 6,
+};
+const CUE = /^(option|options|number|no|seat|seats|choice|passenger|passengers|people|persons|person|ticket|tickets|the|choose|pick|select)$/;
+/** A number between 1 and max from any alternative ("option two", "2", "second", "to", "option2"). */
 export function parseNumber(alternatives: string[], max: number): number | undefined {
   for (const raw of alternatives) {
     const tokens = clean(raw).split(' ').filter(Boolean);
     const short = tokens.length <= 3;
     for (let i = 0; i < tokens.length; i++) {
       const t = tokens[i];
-      const cue = i > 0 && /^(option|number|no|seat|seats|choice|passenger|passengers|people|persons|tickets?)$/.test(tokens[i - 1]);
+      const cue = i > 0 && CUE.test(tokens[i - 1]);
       let n: number | undefined;
-      if (/^\d+$/.test(t)) n = Number(t);
+      const digits = t.match(/^(?:option|number|no)?(\d+)(?:st|nd|rd|th)?$/);
+      if (digits) n = Number(digits[1]);
       else if (NUMBER_WORDS[t] != null) n = NUMBER_WORDS[t];
       else if ((short || cue) && HOMOPHONES[t] != null) n = HOMOPHONES[t];
       if (n != null && n >= 1 && n <= max) return n;
     }
+    if (/\b(just me|only me|myself|alone|me alone|single person)\b/.test(clean(raw))) return 1;
+  }
+  return undefined;
+}
+
+/** Match a spoken clock time ("8 15", "eight fifteen pm", "8:30") to one of the given times. */
+export function parseTimeChoice(alternatives: string[], isoTimes: string[]): number | undefined {
+  const words: Record<string, number> = { one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10, eleven: 11, twelve: 12, fifteen: 15, thirty: 30, forty: 40, 'forty five': 45, fortyfive: 45, half: 30, quarter: 15 };
+  const parts = isoTimes.map(iso => {
+    const [h, m] = new Date(iso).toLocaleTimeString('en-GB', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit' }).split(':').map(Number);
+    return { h, m };
+  });
+  for (const raw of alternatives) {
+    const a = clean(raw).replace(/forty five/g, 'fortyfive');
+    const nums = (a.match(/\d+|[a-z]+/g) ?? []).map(t => (/^\d+$/.test(t) ? Number(t) : words[t])).filter((n): n is number => n != null);
+    const colon = raw.match(/(\d{1,2})[:.](\d{2})/);
+    let hour: number | undefined, minute = 0;
+    if (colon) { hour = Number(colon[1]); minute = Number(colon[2]); }
+    else if (nums.length) {
+      const first = nums[0];
+      if (first >= 100) { hour = Math.floor(first / 100); minute = first % 100; } // "815"
+      else { hour = first; minute = nums[1] != null && nums[1] < 60 ? nums[1] : 0; }
+    }
+    if (hour == null || hour > 23) continue;
+    const pm = /\b(pm|p m|evening|night)\b/.test(a), am = /\b(am|a m|morning)\b/.test(a);
+    const idx = parts.findIndex(p => p.m === minute && (p.h === hour || (!am && p.h === hour + 12) || (pm && p.h === hour + 12)));
+    if (idx >= 0) return idx + 1;
   }
   return undefined;
 }
