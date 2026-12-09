@@ -1,0 +1,18 @@
+import { useMemo, useState } from 'react';
+import { findLocation, locationOptions } from '../lib/transitData';
+
+// Editable native dropdown: keyboard input, suggestions, and manual place entry.
+export default function LocationDropdown({id, value, onChange, placeholder, disabled}: {id:string; value:string; onChange:(value:string)=>void; placeholder:string; disabled?:boolean}) {
+  const [focused, setFocused] = useState(false);
+  const options = useMemo(() => {
+    const selected = findLocation(value);
+    const q = selected ? '' : value.trim().toLowerCase();
+    const matching = q ? locationOptions.filter(s => `${s.name} ${s.city} ${s.id} ${s.label}`.toLowerCase().includes(q)) : locationOptions.filter(s => s.source === 'seed');
+    return selected ? [selected, ...matching.filter(s => s.label !== selected.label)].slice(0, 80) : matching.slice(0, 80);
+  }, [value]);
+  return <>
+    <input id={id} list={`${id}-locations`} value={value} onChange={e => onChange(e.target.value)} placeholder={placeholder} autoComplete="off" required disabled={disabled} onFocus={e => {setFocused(true); e.currentTarget.select();}} onBlur={() => setFocused(false)} aria-describedby={`${id}-help`} />
+    <datalist id={`${id}-locations`}>{options.map(s => <option key={`${s.source}-${s.id}`} value={s.label} />)}</datalist>
+    <span id={`${id}-help`} className="sr-only">{focused ? 'Type a city or stop name to filter the dropdown, or enter a custom place. TN demo and Chennai GTFS are separate datasets.' : 'Choose a stop from the dropdown or enter a custom place.'}</span>
+  </>;
+}

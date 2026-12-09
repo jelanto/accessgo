@@ -1,0 +1,9 @@
+AccessGo - saved journey management and email login update
+Apply over AccessGo_View_Saved_Journeys and the preceding updates.
+1. Stop frontend (Ctrl+C), extract ZIP into AccessGo-Integrated with overwrite.
+2. In Supabase SQL Editor run supabase/manage_saved_journeys.sql once. It enables authenticated owner-only deletion and preference updates on trips. No records are deleted by the migration.
+3. Authentication > Sign In / Providers > Email: enable email/password sign-in and allow new user signups if needed. Keep email confirmation enabled. Authentication > URL Configuration: allow http://localhost:5173/ for local confirmation and recovery. Existing Google settings need no changes.
+4. Start frontend with npm.cmd run dev and refresh. Backend need not restart.
+5. Saved journeys: Remove journey (confirm), Clear saved preferences (only if recorded; confirm), View journey. Global accessibility preferences are unchanged by clear. Guests use local storage; account journeys use trips and RLS. The old saved_journeys table is preserved as legacy data; do not rerun the earlier import migration after deleting a journey, because it could import legacy records again.
+6. Email login: create account, confirm email if required, then sign in. For a Google account without an AccessGo password, use Forgot password with the same email, if Supabase permits recovery for the account. Open the recovery email, enter and confirm a new password. Do not enter your Google password. Default Supabase email sending may be limited; use custom SMTP for production. Passwords handled by Supabase Auth, not public tables.
+Testing: active frontend TypeScript check passed (unused IndiaMap.tsx omitted because react-leaflet types were unavailable in this environment); five mocked database operation checks passed. Live SQL, auth/email delivery and browser behavior require testing in your Supabase project.

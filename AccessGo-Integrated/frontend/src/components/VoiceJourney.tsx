@@ -1,0 +1,301 @@
+import { useEffect, useRef, useState } from 'react';
+import { Mic, Square } from 'lucide-react';
+import { locationOptions, placeName, type LocationOption } from '../lib/transitData';
+import { physicalPreferences, uiPreferences } from '../lib/routeAccess';
+import type { RouteGroup } from '../lib/routeGroups';
+import {
+  cancelSpeech, earcon, listen, MicMonitor, recognitionSupported, speakText, spell, unlockAudio, VoiceError, type ListenState,
+} from '../lib/voice';
+import { matchPlaces, parseGlobal, parseKeyword, parseNumber, parseYesNo, placeKind, prepareIndex } from '../lib/voiceMatch';
+import {
+  addDays, autoPickSeats, describeSeat, isBookable, layoutFor, slotChoices, timetableChoices, todayIst,
+  type Booking, type DepartureChoice,
+} from '../lib/booking';
+import { SeatTakenError, takenSeats } from '../lib/bookingStore';
+
+// Kept for older imports: speech output now lives in lib/voice.
+export { speakText } from '../lib/voice';
+
+export type VoiceBookRequest = { route: RouteGroup; choice: DepartureChoice; passengers: number; assistance: string[]; firstLegSeats?: string[]; prefs: Record<string, boolean>; origin: string; destination: string };
+type Props = {
+  preferences: Record<string, boolean>;
+  onSearch?: (from: string, to: string, prefs: Record<string, boolean>) => Promise<RouteGroup[]>;
+  onBook?: (request: VoiceBookRequest) => Promise<Booking>;
+  routeDetails?: (route: RouteGroup, prefs: Record<string, boolean>) => string;
+  onPreferences?: (prefs: Record<string, boolean>) => void;
+  preferencesOnly?: boolean;
+  disabled?: boolean;
+  /** Listen for Alt+V anywhere on the page to start (one instance only). */
+  hotkey?: boolean;
+};
+
+class Stopped extends Error { constructor() { super('Voice input stopped.'); } }
+const HELP = 'Speak after the tone. Say repeat to hear the question again, or stop to end voice control.';
+const titleCase = (s: string) => (s === s.toUpperCase() ? s.toLowerCase().replace(/\b[a-z]/g, c => c.toUpperCase()) : s);
+const spokenPlace = (o: LocationOption) => `${titleCase(o.name)}${o.city !== 'Chennai' ? `, ${o.city}` : ''}, ${placeKind(o)}`;
+const clockIst = (iso: string) => new Date(iso).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour: 'numeric', minute: '2-digit' });
+function spokenWhen(iso: string) {
+  const day = new Date(iso).toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+  const today = todayIst();
+  const label = day === today ? 'today' : day === addDays(today, 1) ? 'tomorrow' : new Date(iso).toLocaleDateString('en-IN', { timeZone: 'Asia/Kolkata', weekday: 'long', day: 'numeric', month: 'long' });
+  return `${label} at ${clockIst(iso)}`;
+}
+function shortRoute(r: RouteGroup) {
+  const parts = [r.title.replace(/→/g, ' then '), r.mode];
+  if (r.legs?.length) parts.push(`leaves ${clockIst(r.legs[0].scheduled_departure)}`);
+  else if (r.metro_schedule) parts.push('frequent service');
+  if (r.duration_minutes != null) parts.push(`${r.duration_minutes} minutes`);
+  if (r.transfers) parts.push(`${r.transfers} change${r.transfers > 1 ? 's' : ''}`);
+  if (r.is_demo) parts.push('illustrative estimate');
+  return parts.join(', ');
+}
+
+export default function VoiceJourney({ preferences, onSearch, onBook, routeDetails, onPreferences, preferencesOnly = false, disabled = false, hotkey = false }: Props) {
+  const [running, setRunning] = useState(false);
+  const [status, setStatus] = useState('');
+  const [heard, setHeard] = useState('');
+  const [micState, setMicState] = useState<ListenState>('idle');
+  const [level, setLevel] = useState(0);
+  const active = useRef(false);
+  const abort = useRef<AbortController | null>(null);
+  const monitor = useRef<MicMonitor | null>(null);
+  const prefsRef = useRef(preferences); prefsRef.current = preferences;
+
+  const stop = () => {
+    active.current = false;
+    abort.current?.abort();
+    cancelSpeech();
+    setStatus('Voice input stopped.');
+  };
+  useEffect(() => () => { active.current = false; abort.current?.abort(); monitor.current?.close(); cancelSpeech(); }, []);
+
+  const startRef = useRef<() => void>(() => {});
+  useEffect(() => {
+    if (!hotkey) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.altKey && !e.ctrlKey && !e.metaKey && (e.key === 'v' || e.key === 'V' || e.code === 'KeyV')) { e.preventDefault(); startRef.current(); }
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [hotkey]);
+
+  const check = () => { if (!active.current) throw new Stopped(); };
+  const say = async (text: string) => { check(); setStatus(text); await speakText(text); check(); };
+
+  /** Ask a question and keep asking (briefly) until the answer parses. */
+  async function ask<T>(prompt: string, parse: (alts: string[]) => T | undefined, o: { reprompt?: string; quick?: boolean; tries?: number; maxMs?: number; miss?: (heard: string) => string } = {}): Promise<T> {
+    let text = prompt, misses = 0;
+    const tries = o.tries ?? 3;
+    for (;;) {
+      await say(text);
+      setHeard('');
+      monitor.current?.resetPeak();
+      let alts: string[];
+      try {
+        alts = await listen({
+          accept: o.quick ? a => parse(a) !== undefined || parseGlobal(a) !== undefined : undefined,
+          signal: abort.current?.signal, onState: setMicState, onInterim: setHeard, maxMs: o.maxMs,
+        });
+      } catch (e) {
+        if (!(e instanceof VoiceError)) throw e;
+        if (e.code === 'aborted') throw new Stopped();
+        // Some phones cannot share the microphone with the level meter: drop the meter and retry.
+        if (e.code === 'audio-capture' && monitor.current) { monitor.current.close(); monitor.current = null; text = o.reprompt ?? prompt; continue; }
+        if (e.fatal) throw e;
+        if (++misses >= tries) throw new VoiceError(e.code, 'I could not hear a reply, so voice control has stopped. Press the voice button to try again.');
+        earcon('error');
+        const peak = monitor.current ? monitor.current.peak : 1;
+        const why = e.code === 'network' ? 'Connection problem. ' : peak < 0.1 ? 'I can barely hear you. Move closer to the microphone or speak a little louder. ' : 'Sorry, I did not catch that. ';
+        text = why + (o.reprompt ?? prompt);
+        continue;
+      }
+      setHeard(alts[0]);
+      const command = parseGlobal(alts);
+      if (command === 'stop') throw new Stopped();
+      if (command === 'help') { text = `${HELP} ${o.reprompt ?? prompt}`; continue; }
+      if (command === 'repeat') { text = prompt; continue; }
+      const value = parse(alts);
+      if (value !== undefined) { earcon('ok'); return value; }
+      if (++misses >= tries) throw new Error('I could not understand the answer, so voice control has stopped. Press the voice button to try again, or use the form.');
+      text = `${o.miss ? o.miss(alts[0]) : `Sorry, I heard ${alts[0]}.`} ${o.reprompt ?? prompt}`;
+    }
+  }
+  const askYesNo = (prompt: string) => ask(prompt, parseYesNo, { quick: true, reprompt: 'Please say yes or no.' });
+
+  async function selectPlace(which: 'start' | 'end'): Promise<string> {
+    const first = which === 'start' ? 'Where are you starting from? Say a station, bus stop or area.' : 'Where are you going?';
+    for (let round = 0; round < 3; round++) {
+      const matches = await ask(round ? 'Please say the place name again.' : first, alts => { const m = matchPlaces(alts, locationOptions); return m.length ? m : undefined; },
+        { reprompt: 'Say the name of a station, bus stop or area.', maxMs: 11000, miss: h => `I could not find ${h}.` });
+      const [top, second] = matches;
+      if (matches.length === 1 || top.score - (second?.score ?? 0) >= 0.06) {
+        if (await askYesNo(`${spokenPlace(top.option)}. Is that right?`) === 'yes') return top.option.label;
+        continue;
+      }
+      const pick = await ask(
+        `I found ${matches.length} matches. ${matches.map((m, i) => `${i + 1}: ${spokenPlace(m.option)}.`).join(' ')} Say the number, or say none.`,
+        alts => {
+          if (/\b(none|neither|nothing|other|different|wrong)\b/i.test(alts[0] ?? '')) return 0;
+          const n = parseNumber(alts, matches.length);
+          if (n) return n;
+          const byName = matchPlaces(alts, matches.map(m => m.option), 1)[0];
+          return byName ? matches.findIndex(m => m.option === byName.option) + 1 : undefined;
+        },
+        { quick: true, reprompt: `Say a number from 1 to ${matches.length}, or say none.` });
+      if (pick > 0) return matches[pick - 1].option.label;
+    }
+    throw new Error('I could not confirm the place. Please try again, or choose it from the list.');
+  }
+
+  async function choosePreferences(next: Record<string, boolean>) {
+    for (const p of [...physicalPreferences, ...uiPreferences]) {
+      const answer = await ask(`${p.label}? Currently ${next[p.id] ? 'on' : 'off'}. Say yes, no, or keep.`,
+        alts => parseKeyword(alts, { keep: /\b(keep|same|skip|leave|current)\b/ }) ?? parseYesNo(alts),
+        { quick: true, reprompt: 'Say yes, no, or keep.' });
+      if (answer === 'yes') next[p.id] = true;
+      else if (answer === 'no') next[p.id] = false;
+    }
+  }
+
+  async function voiceBook(route: RouteGroup, prefs: Record<string, boolean>, from: string, to: string) {
+    if (!onBook) return;
+    if (!isBookable(route)) { await say('Seats cannot be booked on this option because it is a road or walking estimate.'); return; }
+    const passengers = await ask('How many passengers? Say a number from 1 to 6.', a => parseNumber(a, 6), { quick: true, reprompt: 'Say a number from 1 to 6.' });
+    let choices = route.legs?.length ? timetableChoices(route) : slotChoices(route, from, to, todayIst());
+    if (!choices.length && !route.legs?.length) choices = slotChoices(route, from, to, addDays(todayIst(), 1));
+    if (!choices.length) { await say('All listed departures for this service have already left. Please search again for later departures.'); return; }
+    const list = choices.slice(0, 3);
+    let choice = list[0];
+    if (list.length > 1) {
+      const n = await ask(`Which departure? ${list.map((c, i) => `${i + 1}: ${spokenWhen(c.departureAt)}`).join('. ')}. Say the number.`,
+        a => parseNumber(a, list.length), { quick: true, reprompt: `Say a number from 1 to ${list.length}.` });
+      choice = list[n - 1];
+    }
+    const help = await askYesNo('Do you need staff assistance when boarding? Say yes or no.');
+    const assistance = help === 'yes' ? [...(prefs.wheelchair || prefs.stepFree ? ['ramp'] : []), 'boarding', 'guide', 'alight'] : [];
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const seg = choice.segments[0];
+      const layout = layoutFor(seg.mode);
+      const taken = (await takenSeats(choice.segments)).get(seg.serviceKey) ?? new Set<string>();
+      check();
+      const seats = autoPickSeats(layout, taken, passengers, prefs);
+      if (!seats.length) { await say(`Sorry, there are not enough free seats on this departure for ${passengers} passengers. Please choose another departure.`); return; }
+      const seatText = seats.map(id => describeSeat(layout.seats.find(s => s.id === id)!)).join('; ');
+      const confirm = await askYesNo(`Book ${passengers} seat${passengers > 1 ? 's' : ''} on ${route.title.replace(/→/g, ' then ')}, ${spokenWhen(choice.departureAt)}. ${seatText}. ${choice.segments.length > 1 ? 'Seats on the connecting service will be chosen near the doors. ' : ''}No payment is needed. Say yes to confirm, or no to cancel.`);
+      if (confirm === 'no') { await say('Okay, nothing was booked.'); return; }
+      try {
+        const booking = await onBook({ route, choice, passengers, assistance, firstLegSeats: seats, prefs, origin: from, destination: to });
+        check();
+        setStatus(`Booked. Reference ${booking.reference}.`);
+        await say(`Booked. Your reference is ${spell(booking.reference)}. Again: ${spell(booking.reference)}. You can find this ticket under My bookings.`);
+        return;
+      } catch (e) {
+        if (e instanceof SeatTakenError && attempt === 0) { await say('Those seats were just taken by someone else. I will choose other seats.'); continue; }
+        throw e;
+      }
+    }
+  }
+
+  async function journeyFlow() {
+    const from = await selectPlace('start');
+    const to = await selectPlace('end');
+    if (from === to) throw new Error('The starting point and destination are the same. Please start again.');
+    const next: Record<string, boolean> = { ...prefsRef.current, voiceGuidance: true };
+    const keep = await ask('To keep your accessibility settings, say keep. To change them, say change.',
+      alts => parseKeyword(alts, { keep: /\b(keep|same|yes|ok|okay|fine|skip)\b/, change: /\b(change|modify|edit|update)\b/ }),
+      { quick: true, reprompt: 'Say keep or change.' });
+    if (keep === 'change') await choosePreferences(next);
+    await say('Searching for routes.');
+    const results = await onSearch?.(from, to, next) ?? [];
+    check();
+    if (!results.length) { await say('I did not find a matching route in the available timetable data. You can try other stops or change your accessibility settings.'); return; }
+    const top = results.slice(0, 3);
+    let intro = `I found ${results.length} route option${results.length > 1 ? 's' : ''}. ${top.map((r, i) => `Option ${i + 1}: ${shortRoute(r)}.`).join(' ')}`;
+    for (;;) {
+      const pick = await ask(`${intro} Say an option number, or say done.`,
+        alts => (parseKeyword(alts, { done: /\b(done|finish|finished|exit|nothing|no thanks)\b/ }) ? 0 : parseNumber(alts, top.length)),
+        { quick: true, reprompt: `Say a number from 1 to ${top.length}, or say done.` });
+      if (pick === 0) { await say('Okay. The routes are on screen.'); return; }
+      const route = top[pick - 1];
+      let prompt = `Option ${pick}. ${onBook && isBookable(route) ? 'Say book to reserve seats, ' : 'Say '}details to hear more, or back for other options.`;
+      for (;;) {
+        const action = await ask(prompt, alts => parseKeyword(alts, {
+          book: /\b(book|booking|reserve|ticket|tickets|seat|seats)\b/, details: /\b(detail|details|more|information|info|tell me)\b/,
+          back: /\b(back|other|another|previous|options)\b/, done: /\b(done|finish|exit|nothing)\b/,
+        }), { quick: true, reprompt: prompt });
+        if (action === 'details') { await say(routeDetails?.(route, next) ?? shortRoute(route)); prompt = `${onBook && isBookable(route) ? 'Say book to reserve seats, ' : 'Say '}back for other options, or done.`; continue; }
+        if (action === 'back') break;
+        if (action === 'done') { await say('Okay. The routes are on screen.'); return; }
+        await voiceBook(route, next, placeName(from), placeName(to));
+        return;
+      }
+      intro = `Options: ${top.map((r, i) => `${i + 1}: ${r.title.replace(/→/g, ' then ')}.`).join(' ')}`;
+    }
+  }
+
+  async function preferencesFlow() {
+    const next = { ...prefsRef.current };
+    await choosePreferences(next);
+    const summary = [...physicalPreferences, ...uiPreferences].filter(p => next[p.id]).map(p => p.label).join(', ') || 'none';
+    if (await askYesNo(`Selected: ${summary}. Say yes to save, or no to cancel.`) !== 'yes') { await say('Preferences not changed.'); return; }
+    onPreferences?.(next);
+    await say('Accessibility preferences saved.');
+  }
+
+  async function start() {
+    if (active.current) return;
+    unlockAudio();
+    cancelSpeech();
+    if (!recognitionSupported()) {
+      const msg = 'Speech recognition is not available in this browser. Use Google Chrome or Microsoft Edge, or use the dropdowns.';
+      setStatus(msg); void speakText(msg); return;
+    }
+    active.current = true;
+    abort.current = new AbortController();
+    setRunning(true); setHeard('');
+    prepareIndex(locationOptions);
+    try {
+      setStatus('Requesting microphone…');
+      const mic = new MicMonitor(setLevel);
+      await mic.open(); // one permission prompt up front, never mid-conversation
+      monitor.current = mic;
+      check();
+      if (!preferencesOnly) await say('Voice planning. Speak after the tone. Say stop at any time.');
+      await (preferencesOnly ? preferencesFlow() : journeyFlow());
+    } catch (e) {
+      if (!(e instanceof Stopped) && active.current) {
+        const msg = e instanceof Error ? e.message : 'Voice input failed.';
+        setStatus(msg); earcon('error'); await speakText(msg);
+      }
+    } finally {
+      active.current = false;
+      monitor.current?.close(); monitor.current = null;
+      setRunning(false); setMicState('idle'); setLevel(0);
+    }
+  }
+  startRef.current = () => { if (!disabled || running) { if (running) stop(); else void start(); } };
+
+  const listening = micState === 'listening' || micState === 'hearing';
+  return (
+    <div className="voice-panel">
+      <button type="button" className={`secondary-button voice-button${running ? ' is-running' : ''}`} disabled={disabled && !running}
+        onClick={running ? stop : () => void start()} aria-keyshortcuts={hotkey ? 'Alt+V' : undefined}
+        aria-label={running ? 'Stop voice input' : preferencesOnly ? 'Set accessibility preferences by voice' : 'Plan and book a journey by voice'}>
+        {running ? <Square size={17} /> : <Mic size={18} />} {running ? 'Stop voice input' : preferencesOnly ? 'Set preferences by voice' : 'Plan journey by voice'}
+        {hotkey && !running && <kbd aria-hidden="true">Alt+V</kbd>}
+      </button>
+      {running && (
+        <div className={`voice-meter${listening ? ' is-listening' : ''}`} aria-hidden="true">
+          <span className="voice-dot" />
+          <span className="voice-meter-bar"><i style={{ width: `${Math.round(Math.min(1, level * 1.4) * 100)}%` }} /></span>
+          <span className="voice-meter-label">{listening ? (micState === 'hearing' ? 'Hearing you…' : 'Listening — speak now') : micState === 'starting' ? 'Starting microphone…' : 'Speaking…'}</span>
+        </div>
+      )}
+      <p role="status" aria-live="polite" className="voice-status">
+        {status || (preferencesOnly ? 'Answer yes, no or keep for each of the six settings. Microphone permission is required.' : 'Speak your start, destination and preferences, then book seats by voice. Microphone permission is required.')}
+      </p>
+      {running && heard && <p className="voice-heard" aria-hidden="true">Heard: “{heard}”</p>}
+    </div>
+  );
+}
