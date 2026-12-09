@@ -96,6 +96,23 @@ app.Use(async (context, next) =>
     }
 });
 
+// Load the GTFS timetable in the background as soon as the server starts, so the first
+// route search does not wait for it (important when a free host wakes the server up).
+app.Lifetime.ApplicationStarted.Register(() =>
+{
+    _ = Task.Run(() =>
+    {
+        try
+        {
+            app.Services.GetRequiredService<TransitService>().GetStatus();
+        }
+        catch (Exception ex)
+        {
+            app.Logger.LogError(ex, "Background GTFS load failed");
+        }
+    });
+});
+
 app.UseCors();
 
 app.MapCoreEndpoints();

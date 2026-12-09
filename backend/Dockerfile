@@ -11,8 +11,11 @@ WORKDIR /app
 COPY --from=build /app/publish ./
 # Chennai GTFS timetable; the API looks for data/chennai_gtfs.zip next to the app.
 COPY data/ ./data/
+# Workstation GC and an 80% heap cap use less memory on small (512 MB) free instances.
 ENV ASPNETCORE_ENVIRONMENT=Production \
     TZ=Asia/Kolkata \
-    PORT=8080
+    PORT=8080 \
+    DOTNET_gcServer=0 \
+    DOTNET_GCHeapHardLimitPercent=0x50
 EXPOSE 8080
 ENTRYPOINT ["dotnet", "AccessGo.Api.dll"]
